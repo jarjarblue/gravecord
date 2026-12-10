@@ -195,8 +195,22 @@ jobs:
               let Some(dir) = crate::storage::data_dir() else { return; };
               let (tx, mut rx) = mpsc::channel::<Job>(16);
               handle.spawn(async move {
-                  let result = run(dir.join("streamdeck-session-v1"), tx).await;
-                  if let Err(error) = result { tracing::warn!(%error, "Stream Deck local integration stopped"); }
+                  let path = dir.join("streamdeck-session-v1");
+                  let diagnostic = dir.join("streamdeck-native-status.txt");
+                  while !tx.is_closed() {
+                      match run(path.clone(), tx.clone()).await {
+                          Ok(()) => break,
+                          Err(error) => {
+                              tracing::warn!(%error, "Stream Deck local listener restarting");
+                              let _ = std::fs::write(&diagnostic, format!("Listener restarting: {error}"));
+                              tokio::select! {
+                                  _ = tx.closed() => break,
+                                  _ = tokio::time::sleep(Duration::from_millis(750)) => {}
+                              }
+                          }
+                      }
+                  }
+                  let _ = std::fs::write(diagnostic, "Native listener stopped");
               });
               cx.spawn(async move |this, cx| {
                   while let Some((command, reply)) = rx.recv().await {
@@ -212,23 +226,54 @@ jobs:
               }).detach();
           }
           
+          fn make_pipe(first: bool) -> std::io::Result<NamedPipeServer> {
+              ServerOptions::new().first_pipe_instance(first).reject_remote_clients(true)
+                  .in_buffer_size(LIMIT as u32).out_buffer_size(LIMIT as u32).create(PIPE)
+          }
+
           async fn run(path: std::path::PathBuf, tx: mpsc::Sender<Job>) -> std::io::Result<()> {
-              let mut pipe = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true)
-                  .in_buffer_size(LIMIT as u32).out_buffer_size(LIMIT as u32).create(PIPE)?;
-              let secret = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+              let mut listener = make_pipe(true)?;
+              let secret = std::sync::Arc::new(format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()));
               if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
-              // Stored only in the user's existing private local app-data directory. This is not a Discord token.
-              std::fs::write(&path, &secret)?;
+              std::fs::write(&path, secret.as_bytes())?;
+              let diagnostic = path.with_file_name("streamdeck-native-status.txt");
+              let _ = std::fs::write(&diagnostic, "Native listener ready (protocol 1)");
+              let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
               loop {
-                  tokio::select! { result = pipe.connect() => result?, _ = tx.closed() => break }
-                  let _ = tokio::time::timeout(TIMEOUT, exchange(&mut pipe, &secret, &tx)).await;
-                  // Keep the first pipe instance allocated; a client cannot take over the name between requests.
-                  pipe.disconnect()?;
+                  tokio::select! {
+                      result = listener.connect() => {
+                          if let Err(error) = result {
+                              // A client can connect and vanish before ConnectNamedPipe runs.
+                              // Never let that event kill the server or invalidate other clients.
+                              let replacement = make_pipe(false)?;
+                              listener = replacement;
+                              tracing::debug!(%error, "Stream Deck abandoned connection before accept");
+                              continue;
+                          }
+                      },
+                      _ = tx.closed() => break,
+                  }
+                  // Establish the next listening instance BEFORE handing this one to a worker.
+                  // Dropping an individual client cannot destroy or disconnect the listener.
+                  let replacement = make_pipe(false)?;
+                  let mut client = std::mem::replace(&mut listener, replacement);
+                  let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
+                  let tx = tx.clone();
+                  let secret = secret.clone();
+                  tokio::spawn(async move {
+                      let _permit = permit;
+                      match tokio::time::timeout(TIMEOUT, exchange(&mut client, secret.as_str(), &tx)).await {
+                          Ok(Ok(())) => {},
+                          Ok(Err(error)) => tracing::debug!(%error, "Stream Deck client disconnected"),
+                          Err(_) => tracing::debug!("Stream Deck client request timed out"),
+                      }
+                      // Close only this connected instance. No DisconnectNamedPipe/reuse race.
+                  });
               }
               let _ = std::fs::remove_file(path);
               Ok(())
           }
-          
+
           async fn exchange(pipe: &mut NamedPipeServer, secret: &str, tx: &mpsc::Sender<Job>) -> std::io::Result<()> {
               let size = pipe.read_u32_le().await? as usize;
               if size == 0 || size > LIMIT { return Err(std::io::Error::other("invalid request size")); }
@@ -243,8 +288,10 @@ jobs:
                   _ => Reply::error("Invalid local session or command", State::default()),
               };
               let bytes = serde_json::to_vec(&response).map_err(std::io::Error::other)?;
-              pipe.write_u32_le(bytes.len() as u32).await?;
-              pipe.write_all(&bytes).await?;
+              let mut frame = Vec::with_capacity(4 + bytes.len());
+              frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+              frame.extend_from_slice(&bytes);
+              pipe.write_all(&frame).await?;
               // The client closes after receiving the complete response. Avoid DisconnectNamedPipe discarding unread data.
               let mut eof = [0u8; 1];
               let _ = tokio::time::timeout(Duration::from_millis(500), pipe.read(&mut eof)).await;
@@ -383,6 +430,83 @@ jobs:
           '@ | Set-Content native-patch/settings-button.rs -Encoding utf8NoBOM
           $settingsBlock = [IO.File]::ReadAllText((Join-Path $PWD 'native-patch/settings-button.rs'))
           Replace-Once app/src/ui/settings.rs '            if page == Page::Appearance {' ($settingsBlock + "            if page == Page::Appearance {")
+      - name: Generate native Windows transport regression test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Get-Content app/src/streamdeck.rs -Raw
+          $start = $source.IndexOf('pub(crate) fn start(')
+          $end = $source.IndexOf('fn make_pipe(', $start)
+          $installer = $source.IndexOf('/// Launch the Windows file association', $end)
+          if ($start -lt 0 -or $end -lt $start -or $installer -lt $end) { throw 'Cannot isolate native transport for regression test' }
+          $header = $source.Substring(0, $start).Replace('use gpui::Context;', '')
+          $transport = $source.Substring($end, $installer - $end)
+          $test = @'
+          async fn connect() -> tokio::net::windows::named_pipe::NamedPipeClient {
+              let until = std::time::Instant::now() + Duration::from_secs(4);
+              loop {
+                  match tokio::net::windows::named_pipe::ClientOptions::new().open(PIPE) {
+                      Ok(pipe) => return pipe,
+                      Err(error) => {
+                          assert!(std::time::Instant::now() < until, "Pipe connection failed: {error}");
+                          tokio::time::sleep(Duration::from_millis(30)).await;
+                      }
+                  }
+              }
+          }
+          async fn status(secret: &str) -> serde_json::Value {
+              let mut pipe = connect().await;
+              let body = serde_json::to_vec(&serde_json::json!({"version":1,"secret":secret,"command":"status"})).unwrap();
+              let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+              frame.extend_from_slice(&body);
+              pipe.write_all(&frame).await.unwrap();
+              let size = pipe.read_u32_le().await.unwrap() as usize;
+              assert!((1..=LIMIT).contains(&size));
+              let mut reply = vec![0;size];
+              pipe.read_exact(&mut reply).await.unwrap();
+              serde_json::from_slice(&reply).unwrap()
+          }
+          fn main() {
+              tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+                  tokio::time::timeout(Duration::from_secs(30), async {
+                      let dir = std::env::temp_dir().join(format!("gravecord-pipe-test-{}", uuid::Uuid::new_v4()));
+                      let path = dir.join("streamdeck-session-v1");
+                      let (tx, mut rx) = mpsc::channel::<Job>(16);
+                      let ui = tokio::spawn(async move {
+                          while let Some((command, reply)) = rx.recv().await {
+                              assert!(matches!(command, Command::Status));
+                              let _ = reply.send(Reply { ok: true, state: State { ready: true, ..State::default() }, error: None });
+                          }
+                      });
+                      let server = tokio::spawn(run(path.clone(), tx));
+                      while !path.exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
+                      let secret = std::fs::read_to_string(&path).unwrap();
+                      assert!(status(&secret).await["ok"] == true);
+                      // Reproduce the user's bare connect/disconnect and interrupted writes.
+                      drop(connect().await);
+                      let mut partial = connect().await;
+                      partial.write_all(&100u32.to_le_bytes()).await.unwrap();
+                      drop(partial);
+                      for _ in 0..12 {
+                          let result = status(&secret).await;
+                          assert!(result["ok"] == true && result["state"]["ready"] == true);
+                          drop(connect().await);
+                          tokio::time::sleep(Duration::from_millis(30)).await;
+                      }
+                      assert!(status("invalid").await["ok"] == false);
+                      let (a,b,c) = tokio::join!(status(&secret),status(&secret),status(&secret));
+                      for reply in [a,b,c] { assert!(reply["ok"] == true); }
+                      assert!(!server.is_finished(), "Native listener stopped unexpectedly");
+                      ui.abort();
+                      server.abort();
+                      let _ = std::fs::remove_dir_all(dir);
+                      println!("PASS: status frames, interrupted clients, invalid session, concurrent connections");
+                  }).await.expect("native transport test timed out");
+              });
+          }
+          '@
+          New-Item -ItemType Directory -Force app/src/bin | Out-Null
+          ($header + $transport + $test) | Set-Content app/src/bin/streamdeck_pipe_smoke.rs -Encoding utf8NoBOM
       - name: Restore Cargo dependency downloads
         uses: actions/cache@v4
         continue-on-error: true
@@ -436,7 +560,7 @@ jobs:
             Write-Warning 'sccache unavailable; compiling normally.'
           }
           $timer = [Diagnostics.Stopwatch]::StartNew()
-          cargo build --release --locked -p gravecord --jobs 2
+          cargo build --release --locked -p gravecord --bin gravecord --jobs 2
           $buildExit = $LASTEXITCODE
           $timer.Stop()
           $summary = "### Gravecord compile metrics" + [Environment]::NewLine + ("Compile time: {0:N1} minutes" -f $timer.Elapsed.TotalMinutes)
@@ -449,6 +573,8 @@ jobs:
           }
           $summary | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           if ($buildExit -ne 0) { throw "Compilation failed with exit code $buildExit" }
+          cargo run --release --locked -p gravecord --bin streamdeck_pipe_smoke --jobs 2
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows pipe regression test failed' }
       - name: Prepare executable-only update package
         shell: pwsh
         run: |
