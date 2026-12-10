@@ -290,24 +290,62 @@ jobs:
           '@ | Set-Content native-patch/root-impl.rs -Encoding utf8NoBOM
           @'
           
-          /// Extract the embedded plugin and ask Windows to open the Stream Deck installer.
+          /// Launch the Windows file association from an independent STA worker.
+          /// Do not call shell extensions or open modal dialogs inside the GPUI event callback.
           pub(crate) fn install_plugin() -> std::io::Result<()> {
-              use std::os::windows::ffi::OsStrExt;
-              use windows::core::{PCWSTR, w};
-              use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+              use std::sync::atomic::{AtomicBool, Ordering};
+              static BUSY: AtomicBool = AtomicBool::new(false);
               if crate::storage::is_capture_run() || crate::storage::is_profile_run() {
                   return Err(std::io::Error::other("Plugin install is disabled for test profiles"));
               }
               let dir = crate::storage::data_dir().ok_or_else(|| std::io::Error::other("No local app data"))?.join("streamdeck");
-              std::fs::create_dir_all(&dir)?;
+              if BUSY.swap(true, Ordering::AcqRel) { return Ok(()); }
+              let worker = std::thread::Builder::new().name("streamdeck-install".into()).spawn(move || {
+                  struct Reset;
+                  impl Drop for Reset {
+                      fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
+                  }
+                  let _reset = Reset;
+                  let result = launch_plugin(&dir);
+                  if let Err(error) = result {
+                      tracing::warn!(%error, "Stream Deck plugin installer failed");
+                      let _ = std::fs::create_dir_all(&dir);
+                      let _ = std::fs::write(dir.join("install-error.txt"), error.to_string());
+                      // This dialog belongs to the worker, not the GPUI window.
+                      use windows::core::{PCWSTR, w};
+                      use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK, MB_ICONWARNING};
+                      let message: Vec<u16> = format!("Could not open Stream Deck installer: {error}\nInstall Elgato Stream Deck first, or open the .streamDeckPlugin package manually.")
+                          .encode_utf16().chain(std::iter::once(0)).collect();
+                      unsafe { MessageBoxW(None, PCWSTR(message.as_ptr()), w!("Gravecord Stream Deck"), MB_OK | MB_ICONWARNING); }
+                  } else {
+                      let _ = std::fs::remove_file(dir.join("install-error.txt"));
+                  }
+              });
+              if let Err(error) = worker {
+                  BUSY.store(false, Ordering::Release);
+                  return Err(error);
+              }
+              Ok(())
+          }
+
+          fn launch_plugin(dir: &std::path::Path) -> std::io::Result<()> {
+              use std::os::windows::ffi::OsStrExt;
+              use windows::core::{PCWSTR, w};
+              use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+              use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+              std::fs::create_dir_all(dir)?;
               let path = dir.join("Gravecord-3.1.0.streamDeckPlugin");
               std::fs::write(&path, include_bytes!("gravecord-streamdeck.streamDeckPlugin"))?;
               let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+              unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.ok().map_err(std::io::Error::other)?;
+              struct ComGuard;
+              impl Drop for ComGuard { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
+              let _com = ComGuard;
               let result = unsafe {
                   ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
               };
               if result.0 as isize <= 32 {
-                  return Err(std::io::Error::other("Could not open Stream Deck installer; install Elgato Stream Deck first"));
+                  return Err(std::io::Error::other(format!("Windows file association error {}", result.0 as isize)));
               }
               Ok(())
           }
@@ -330,13 +368,9 @@ jobs:
                               .child(div().id("native-streamdeck-install-button").px(px(14.)).py(px(8.))
                                   .rounded(px(8.)).bg(color("--control-secondary-background-default"))
                                   .text_color(color("--control-secondary-text-default")).cursor_pointer()
-                                  .on_click(cx.listener(|this, _, _, cx| {
-                                      match crate::streamdeck::install_plugin() {
-                                          Ok(()) => this.show_app_toast("Stream Deck installer opened.", cx),
-                                          Err(error) => {
-                                              tracing::warn!(%error, "Stream Deck plugin installation failed");
-                                              this.show_app_toast("Could not open the Stream Deck installer. Check that Stream Deck is installed.", cx);
-                                          }
+                                  .on_click(cx.listener(|_, _, _, _| {
+                                      if let Err(error) = crate::streamdeck::install_plugin() {
+                                          tracing::warn!(%error, "Could not start Stream Deck installer worker");
                                       }
                                   })).child("Install Stream Deck plugin"))
                               .child(div().id("native-streamdeck-repair-button").text_size(px(13.))
@@ -399,12 +433,12 @@ jobs:
           if ($answer -cne 'UPDATE') { Write-Host 'Installation cancelled; build retained.'; return }
           if (Get-Process gravecord -ErrorAction SilentlyContinue) { throw 'Gravecord is still running. Quit it first; nothing was replaced.' }
           $backup = "$InstallExe.pre-streamdeck-$(Get-Date -Format yyyyMMdd-HHmmss).bak"
-          Copy-Item -LiteralPath $InstallExe -Destination $backup -ErrorAction Stop
+          if (Test-Path -LiteralPath $backup) { throw 'Backup path already exists; retry installation.' }
           $staged = "$InstallExe.streamdeck-new"
           try {
               Copy-Item -LiteralPath $built -Destination $staged -Force
               if ((Get-FileHash -LiteralPath $built).Hash -ne (Get-FileHash -LiteralPath $staged).Hash) { throw 'Copy verification failed' }
-              [IO.File]::Replace($staged, $InstallExe, $null)
+              [IO.File]::Replace($staged, $InstallExe, $backup)
           } catch { Remove-Item -LiteralPath $staged -ErrorAction SilentlyContinue; throw }
           Write-Host "Updated $InstallExe`nBackup: $backup" -ForegroundColor Green
           Start-Process -FilePath $InstallExe -WorkingDirectory $installDir
