@@ -99,7 +99,8 @@ for name in ("icon",*actions):
         if name=="icon" and mode:continue
         for size,scale in ((72,""),(144,"@2x")):
             (P/(name+suffix+scale+".png")).write_bytes(icon(name,size,mode))
-subprocess.run(["npm.cmd" if os.name=="nt" else "npm","install","--prefix",str(P),"--ignore-scripts","--no-audit","--no-fund","--omit=dev"],check=True)
+assert (P / "package.json").is_file(), "Plugin package.json missing"
+subprocess.run(["npm.cmd" if os.name=="nt" else "npm","install","--ignore-scripts","--no-audit","--no-fund","--omit=dev"],cwd=str(P),check=True)
 subprocess.run(["node","--check",str(P/"plugin.js")],check=True)
 OUT.parent.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(OUT,"w",zipfile.ZIP_DEFLATED) as z:
