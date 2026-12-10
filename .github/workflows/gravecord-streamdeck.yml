@@ -3,27 +3,35 @@ on:
   push:
     paths:
       - '.github/workflows/gravecord-streamdeck.yml'
+      - '.streamdeck/**'
   workflow_dispatch:
     inputs:
       upstream:
         description: 'Upstream release tag (latest selects newest stable release)'
         required: true
         default: latest
+  schedule:
+    - cron: '19 8 * * 1'
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: gravecord-native-build
   cancel-in-progress: false
 jobs:
-  build:
-    runs-on: windows-2025
-    timeout-minutes: 360
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.upstream.outputs.tag }}
+      version: ${{ steps.upstream.outputs.version }}
+      skip: ${{ steps.upstream.outputs.skip }}
     steps:
       - name: Resolve upstream release
         id: upstream
         shell: pwsh
         env:
-          REQUESTED_TAG: ${{ inputs.upstream || 'v0.5.5' }}
+          REQUESTED_TAG: ${{ inputs.upstream || 'latest' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:REQUESTED_TAG
@@ -31,16 +39,46 @@ jobs:
             $tag = (Invoke-RestMethod 'https://api.github.com/repos/LoreanXavier/gravecord/releases/latest').tag_name
           }
           if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw "Unsupported release tag: $tag" }
+          $skip = $false
+          if ($env:GITHUB_EVENT_NAME -eq 'schedule') {
+            $name = "Gravecord-$tag-StreamDeck-Update"
+            $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+            $url = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=100"
+            $artifacts = (Invoke-RestMethod -Uri $url -Headers $headers).artifacts
+            $skip = @($artifacts | Where-Object { -not $_.expired -and $_.name -eq $name }).Count -gt 0
+          }
           "tag=$tag" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "UPSTREAM_TAG=$tag" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "UPSTREAM_VERSION=$($tag.Substring(1))" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "version=$($tag.Substring(1))" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "skip=$($skip.ToString().ToLowerInvariant())" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      UPSTREAM_TAG: ${{ needs.resolve.outputs.tag }}
+      UPSTREAM_VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
       - name: Checkout exact upstream release
         uses: actions/checkout@v4
         with:
           repository: LoreanXavier/gravecord
-          ref: ${{ steps.upstream.outputs.tag }}
+          ref: ${{ needs.resolve.outputs.tag }}
           fetch-depth: 1
           persist-credentials: false
+      - name: Checkout Stream Deck package generator
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: streamdeck-tools
+          sparse-checkout: .streamdeck
+          persist-credentials: false
+      - name: Build embedded Stream Deck package
+        shell: pwsh
+        run: |
+          python streamdeck-tools/.streamdeck/build_plugin.py streamdeck-package app/src/gravecord-streamdeck.streamDeckPlugin
+          if ($LASTEXITCODE -ne 0) { throw 'Stream Deck package build failed' }
       - name: Verify version and discover GPUI pin
         shell: pwsh
         run: |
@@ -235,6 +273,30 @@ jobs:
               }
           }
           '@ | Set-Content native-patch/root-impl.rs -Encoding utf8NoBOM
+          @'
+          
+          /// Extract the embedded plugin and ask Windows to open the Stream Deck installer.
+          pub(crate) fn install_plugin() -> std::io::Result<()> {
+              use std::os::windows::ffi::OsStrExt;
+              use windows::core::{PCWSTR, w};
+              use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+              if crate::storage::is_capture_run() || crate::storage::is_profile_run() {
+                  return Err(std::io::Error::other("Plugin install is disabled for test profiles"));
+              }
+              let dir = crate::storage::data_dir().ok_or_else(|| std::io::Error::other("No local app data"))?.join("streamdeck");
+              std::fs::create_dir_all(&dir)?;
+              let path = dir.join("Gravecord-3.1.0.streamDeckPlugin");
+              std::fs::write(&path, include_bytes!("gravecord-streamdeck.streamDeckPlugin"))?;
+              let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+              let result = unsafe {
+                  ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+              };
+              if result.0 as isize <= 32 {
+                  return Err(std::io::Error::other("Could not open Stream Deck installer; install Elgato Stream Deck first"));
+              }
+              Ok(())
+          }
+          '@ | Add-Content native-patch/streamdeck.rs -Encoding utf8NoBOM
           Copy-Item native-patch/streamdeck.rs app/src/streamdeck.rs
           Replace-Once app/src/main.rs 'mod rpc;' "mod rpc;`n#[cfg(windows)]`nmod streamdeck;"
           Replace-Once app/src/shell.rs '        let shell = cx.entity().downgrade();' "        #[cfg(windows)]`n        crate::streamdeck::start(&this.handle, cx);`n        let shell = cx.entity().downgrade();"
@@ -249,13 +311,24 @@ jobs:
                               .id("native-streamdeck-install")
                               .flex().flex_col().gap(px(8.)).mb(px(20.))
                               .child(div().text_size(px(16.)).font_weight(FontWeight(600.)).child("Stream Deck"))
-                              .child(div().text_size(px(14.)).text_color(color("--text-muted")).child("Local native voice controls. Install the matching Stream Deck plugin or restore support after an upstream update."))
+                              .child(div().text_size(px(14.)).text_color(color("--text-muted")).child("Install the embedded Stream Deck plugin for local voice controls. No shortcuts or pairing required."))
                               .child(div().id("native-streamdeck-install-button").px(px(14.)).py(px(8.))
                                   .rounded(px(8.)).bg(color("--control-secondary-background-default"))
                                   .text_color(color("--control-secondary-text-default")).cursor_pointer()
+                                  .on_click(cx.listener(|this, _, _, cx| {
+                                      match crate::streamdeck::install_plugin() {
+                                          Ok(()) => this.show_app_toast("Stream Deck installer opened.", cx),
+                                          Err(error) => {
+                                              tracing::warn!(%error, "Stream Deck plugin installation failed");
+                                              this.show_app_toast("Could not open the Stream Deck installer. Check that Stream Deck is installed.", cx);
+                                          }
+                                      }
+                                  })).child("Install Stream Deck plugin"))
+                              .child(div().id("native-streamdeck-repair-button").text_size(px(13.))
+                                  .text_color(color("--text-link")).cursor_pointer()
                                   .on_click(cx.listener(|_, _, _, cx| {
                                       cx.open_url("https://github.com/jarjarblue/gravecord/actions/workflows/gravecord-streamdeck.yml");
-                                  })).child("Get Stream Deck integration"))
+                                  })).child("Check for a compatible Gravecord update"))
                               .into_any_element());
                       }
           '@ | Set-Content native-patch/settings-button.rs -Encoding utf8NoBOM
@@ -278,6 +351,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/gravecord.exe dist/gravecord.exe
+          Copy-Item app/src/gravecord-streamdeck.streamDeckPlugin dist/Gravecord-3.1.0.streamDeckPlugin
           (Get-FileHash dist/gravecord.exe -Algorithm SHA256).Hash | Set-Content dist/gravecord.sha256 -Encoding ascii
           @'
           param([string]$InstallExe)
@@ -324,6 +398,8 @@ jobs:
           $installer = Get-Content dist/Install-Update.ps1 -Raw
           $installer.Replace('__UPSTREAM_VERSION__', $env:UPSTREAM_VERSION) | Set-Content dist/Install-Update.ps1 -Encoding utf8NoBOM
           Copy-Item native-patch dist/source-patch -Recurse
+          Copy-Item streamdeck-tools/.streamdeck/build_plugin.py dist/source-patch/build_plugin.py
+          git rev-parse HEAD | Set-Content dist/upstream-commit.txt -Encoding ascii
           if (Test-Path LICENSE) { Copy-Item LICENSE dist/ }
           if (Test-Path LICENSE.md) { Copy-Item LICENSE.md dist/ }
           @'
@@ -331,14 +407,15 @@ jobs:
           Upstream source: https://github.com/LoreanXavier/gravecord/releases
           Source changes: see source-patch and the workflow used to build this artifact.
           Open installed Gravecord and run Install-Update.cmd. Follow the prompts.
-          Install the native Stream Deck 3.0.0 plugin separately.
+          In the modified client, open Settings > Voice & Video > Install Stream Deck plugin, or open the included package directly.
+          The Stream Deck inspector has a repair link if an official update replaces the patched client.
           The existing executable is backed up; credentials, settings and assets are untouched.
           This is not an official signed installer. Official updates may overwrite it.
           '@ | Set-Content dist/README.txt
       - name: Upload installable update
         uses: actions/upload-artifact@v4
         with:
-          name: Gravecord-${{ steps.upstream.outputs.tag }}-StreamDeck-Update
+          name: Gravecord-${{ needs.resolve.outputs.tag }}-StreamDeck-Update
           path: dist/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
