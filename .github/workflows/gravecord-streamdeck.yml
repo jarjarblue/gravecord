@@ -383,17 +383,72 @@ jobs:
           '@ | Set-Content native-patch/settings-button.rs -Encoding utf8NoBOM
           $settingsBlock = [IO.File]::ReadAllText((Join-Path $PWD 'native-patch/settings-button.rs'))
           Replace-Once app/src/ui/settings.rs '            if page == Page::Appearance {' ($settingsBlock + "            if page == Page::Appearance {")
+      - name: Restore Cargo dependency downloads
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: gravecord-cargo-downloads-v1-windows-x64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            gravecord-cargo-downloads-v1-windows-x64-
+      - name: Install sccache compiler cache
+        id: sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        continue-on-error: true
+        with:
+          version: "v0.16.0"
       - name: Compile Windows client
         shell: pwsh
         env:
           CARGO_INCREMENTAL: '0'
           CARGO_PROFILE_RELEASE_LTO: 'off'
+          SCCACHE_SETUP: ${{ steps.sccache.outcome }}
+          SCCACHE_GHA_ENABLED: 'true'
+          SCCACHE_GHA_VERSION: gravecord-windows-msvc-v1
         run: |
           $ErrorActionPreference = 'Stop'
           nasm -v
           if ($LASTEXITCODE -ne 0) { throw 'NASM not available' }
+          $cache = $null
+          if ($env:SCCACHE_SETUP -eq 'success') {
+            $cache = Get-Command sccache -ErrorAction SilentlyContinue
+            if (-not $cache -and $env:SCCACHE_PATH -and (Test-Path -LiteralPath $env:SCCACHE_PATH)) {
+              $cache = Get-Command $env:SCCACHE_PATH -ErrorAction SilentlyContinue
+            }
+            if ($cache) {
+              try {
+                & $cache.Source --show-stats
+                if ($LASTEXITCODE -ne 0) { throw 'sccache preflight failed' }
+                $env:RUSTC_WRAPPER = $cache.Source
+                Write-Host 'Using persistent sccache compiler results from GitHub Actions.'
+              } catch {
+                Write-Warning "Compiler cache unavailable; compiling normally: $_"
+                Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+                $cache = $null
+              }
+            }
+          }
+          if (-not $cache) {
+            Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+            Write-Warning 'sccache unavailable; compiling normally.'
+          }
+          $timer = [Diagnostics.Stopwatch]::StartNew()
           cargo build --release --locked -p gravecord --jobs 2
-          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
+          $buildExit = $LASTEXITCODE
+          $timer.Stop()
+          $summary = "### Gravecord compile metrics" + [Environment]::NewLine + ("Compile time: {0:N1} minutes" -f $timer.Elapsed.TotalMinutes)
+          if ($cache) {
+            $stats = & $cache.Source --show-stats 2>&1 | Out-String
+            Write-Host $stats
+            $summary += [Environment]::NewLine + '~~~text' + [Environment]::NewLine + $stats + '~~~'
+          } else {
+            $summary += [Environment]::NewLine + 'Compiler cache disabled for this run.'
+          }
+          $summary | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if ($buildExit -ne 0) { throw "Compilation failed with exit code $buildExit" }
       - name: Prepare executable-only update package
         shell: pwsh
         run: |
