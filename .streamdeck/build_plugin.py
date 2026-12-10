@@ -15,23 +15,23 @@ actions={
 }
 def write(name,data):
     (P/name).write_text(data,encoding="utf-8")
-manifest={"Name":"Gravecord","UUID":"com.jar.gravecord","Author":"Jar Remote Tools","Description":"Native local Gravecord voice controls","Version":"3.1.0.0","SDKVersion":2,"Software":{"MinimumVersion":"6.9"},"OS":[{"Platform":"windows","MinimumVersion":"10"}],"Nodejs":{"Version":"20"},"CodePath":"plugin.js","Icon":"icon","Category":"Gravecord","CategoryIcon":"icon","Actions":[]}
+manifest={"Name":"Gravecord","UUID":"com.jar.gravecord","Author":"Jar Remote Tools","Description":"Native local Gravecord voice controls","Version":"3.1.1.0","SDKVersion":2,"Software":{"MinimumVersion":"6.9"},"OS":[{"Platform":"windows","MinimumVersion":"10"}],"Nodejs":{"Version":"20"},"CodePath":"plugin.js","Icon":"icon","Category":"Gravecord","CategoryIcon":"icon","Actions":[]}
 for key,(title,command,field,call,label) in actions.items():
     manifest["Actions"].append({"Name":title,"UUID":"com.jar.gravecord."+key,"Tooltip":title+" using the native local interface.","Icon":key,"DisableAutomaticStates":True,"Controllers":["Keypad"],"PropertyInspectorPath":"inspector.html","States":[{"Image":key+s,"TitleAlignment":"bottom","FontSize":11} for s in ("","-on","-offline")]})
 write("manifest.json",json.dumps(manifest,indent=2))
-write("package.json",json.dumps({"name":"gravecord-streamdeck","version":"3.1.0","private":True,"dependencies":{"faye-websocket":"0.11.4"}},indent=2))
+write("package.json",json.dumps({"name":"gravecord-streamdeck","version":"3.1.1","private":True,"dependencies":{"faye-websocket":"0.11.4"}},indent=2))
 write("plugin.js",r"""'use strict';
 const net=require('node:net'),fs=require('node:fs'),path=require('node:path');
 const Socket=require('faye-websocket').Client;
 const actions={mute:{command:'toggle_mute',field:'muted'},deafen:{command:'toggle_deafen',field:'deafened'},camera:{command:'toggle_camera',field:'camera',call:true},disconnect:{command:'disconnect',call:true}};
 const PIPE='\\\\.\\pipe\\gravecord-streamdeck-v1';
 function request(command){return new Promise((resolve,reject)=>{
- let secret;try{secret=fs.readFileSync(path.join(process.env.LOCALAPPDATA,'gravecord','streamdeck-session-v1'),'utf8').trim();if(!/^[a-f0-9]{64}$/.test(secret))throw Error();}catch{return reject(Error('Native Gravecord integration unavailable'));}
+ let secret;try{secret=fs.readFileSync(path.join(process.env.LOCALAPPDATA,'gravecord','streamdeck-session-v1'),'utf8').trim();if(!/^[a-f0-9]{64}$/.test(secret))throw Error('Invalid session format');}catch(e){return reject(Error('Native session unavailable: '+(e.code||e.message)));}
  const body=Buffer.from(JSON.stringify({version:1,secret,command})),header=Buffer.alloc(4);header.writeUInt32LE(body.length);
  let buffer=Buffer.alloc(0),done=false;
  const sock=net.createConnection(PIPE);
  function finish(err,value){if(done)return;done=true;clearTimeout(timer);sock.destroy();err?reject(err):resolve(value);}
- const timer=setTimeout(()=>finish(Error('Timed out')),3600);
+ const timer=setTimeout(()=>finish(Error('Native request timed out')),4200);
  sock.once('connect',()=>sock.write(Buffer.concat([header,body])));
  sock.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);if(buffer.length<4)return;const n=buffer.readUInt32LE();if(!n||n>4096||buffer.length>4100)return finish(Error('Invalid response'));if(buffer.length<4+n)return;if(buffer.length!==4+n)return finish(Error('Invalid frame'));try{const r=JSON.parse(buffer.subarray(4));if(typeof r.ok!=='boolean'||typeof r.state?.ready!=='boolean')throw Error('Invalid state');finish(null,r);}catch(e){finish(e);}});
  sock.once('error',finish);sock.once('close',()=>finish(Error('Closed')));
@@ -44,7 +44,7 @@ function paint(c){const a=actions[keys.get(c)];if(!a)return;const available=stat
 function info(c){send('sendToPropertyInspector',c,{state,notice},'com.jar.gravecord.'+panels.get(c));}
 function publish(){for(const c of keys.keys())paint(c);for(const c of panels.keys())info(c);}
 function serial(fn){const p=queue.then(fn);queue=p.catch(()=>{});return p;}
-async function native(command){try{const r=await request(command);state=r.state;notice=r.error||'';publish();return r;}catch(e){state={};notice='Native integration unavailable. If Gravecord was updated, install the matching cloud build.';publish();throw e;}}
+async function native(command){try{let r;try{r=await request(command);}catch(error){if(command!=='status')throw error;await new Promise(resolve=>setTimeout(resolve,200));r=await request('status');}state=r.state;notice=r.error||'';publish();return r;}catch(e){state={};let diagnostic='';try{diagnostic=fs.readFileSync(path.join(process.env.LOCALAPPDATA,'gravecord','streamdeck-native-status.txt'),'utf8').trim().slice(0,180);}catch{}notice='Native connection failed: '+(e.code||e.message)+(diagnostic?' · '+diagnostic:' · Make sure the patched Gravecord is running.');publish();throw e;}}
 function poll(){if(pollPending||(!keys.size&&!panels.size))return;pollPending=true;serial(()=>native('status')).catch(()=>{}).finally(()=>pollPending=false);}
 function shutdown(){clearInterval(timer);process.exit(0);}
 deck.onopen=()=>{deck.send(JSON.stringify({event:arg('registerEvent'),uuid:arg('pluginUUID')}));registered=true;timer=setInterval(poll,750);};deck.onclose=shutdown;deck.onerror=shutdown;process.on('SIGTERM',shutdown);
